@@ -4,7 +4,11 @@ import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:torch_light/torch_light.dart';
 
+import 'camera_light_meter.dart';
 import 'morse_codec.dart';
+import 'morse_light_detector.dart';
+
+const _morseUnit = Duration(milliseconds: 240);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -121,7 +125,6 @@ class TransmitterPage extends StatefulWidget {
 
 class _TransmitterPageState extends State<TransmitterPage> {
   final _textController = TextEditingController(text: 'SOS');
-  static const double _unitMs = 240;
   bool _sending = false;
   bool _lightOn = false;
   String? _error;
@@ -157,7 +160,7 @@ class _TransmitterPageState extends State<TransmitterPage> {
     });
 
     try {
-      final unit = Duration(milliseconds: _unitMs.round());
+      const unit = _morseUnit;
       for (var wi = 0; wi < words.length && run == _generation; wi++) {
         final word = words[wi];
         for (var ci = 0; ci < word.length && run == _generation; ci++) {
@@ -255,20 +258,15 @@ class ReceiverPage extends StatefulWidget {
 
 class _ReceiverPageState extends State<ReceiverPage>
     with WidgetsBindingObserver {
+  final _detector = MorseLightDetector(unit: _morseUnit);
+  final _frameClock = Stopwatch();
   CameraController? _controller;
   bool _starting = false;
-  bool _receiving = false;
-  bool _processingFrame = false;
-  bool _signalOn = false;
-  static const double _threshold = .62;
-  static const double _unitMs = 240;
-  String _decoded = '';
-  String _symbols = '';
+  bool _stopping = false;
+  int _cameraGeneration = 0;
   String? _error;
-  DateTime? _stateChangedAt;
-  DateTime? _lastPulseEndedAt;
-  bool _letterCommitted = true;
-  bool _wordCommitted = true;
+
+  bool get _receiving => _controller != null;
 
   @override
   void initState() {
@@ -285,13 +283,16 @@ class _ReceiverPageState extends State<ReceiverPage>
   }
 
   Future<void> _startCamera() async {
-    if (_starting) return;
+    if (_starting || _stopping || _receiving) return;
+    final generation = ++_cameraGeneration;
+    CameraController? opening;
     setState(() {
       _starting = true;
       _error = null;
     });
     try {
       final cameras = await availableCameras();
+      if (!mounted || generation != _cameraGeneration) return;
       if (cameras.isEmpty) throw CameraException('notFound', 'カメラがありません');
       final back = cameras.where(
         (camera) => camera.lensDirection == CameraLensDirection.back,
@@ -301,107 +302,76 @@ class _ReceiverPageState extends State<ReceiverPage>
         ResolutionPreset.low,
         enableAudio: false,
       );
+      opening = controller;
       await controller.initialize();
-      await controller.startImageStream(_analyzeFrame);
-      if (!mounted) {
-        await controller.dispose();
-        return;
-      }
-      setState(() {
-        _controller = controller;
-        _receiving = true;
-        _stateChangedAt = DateTime.now();
+      if (!mounted || generation != _cameraGeneration) return;
+      await controller.startImageStream((image) {
+        if (mounted && identical(_controller, controller)) _analyzeFrame(image);
       });
+      if (!mounted || generation != _cameraGeneration) return;
+      _frameClock
+        ..reset()
+        ..start();
+      _controller = controller;
+      opening = null;
     } on Exception catch (error) {
-      if (mounted) setState(() => _error = 'カメラを開始できません: $error');
+      if (mounted && generation == _cameraGeneration) {
+        _error = 'カメラを開始できません: $error';
+      }
     } finally {
+      if (opening != null) await _releaseCamera(opening);
       if (mounted) setState(() => _starting = false);
     }
   }
 
   Future<void> _shutdownCamera() async {
+    _cameraGeneration++;
     final controller = _controller;
-    _controller = null;
-    _receiving = false;
-    if (mounted) setState(() {});
-    if (controller != null) {
+    if (controller == null) return;
+    _frameClock.stop();
+    setState(() {
+      _controller = null;
+      _stopping = true;
+      _detector.finish();
+    });
+    await _releaseCamera(controller);
+    if (mounted) setState(() => _stopping = false);
+  }
+
+  Future<void> _releaseCamera(CameraController controller) async {
+    try {
       if (controller.value.isStreamingImages) {
         await controller.stopImageStream();
       }
+    } on CameraException {
+      // Still dispose the controller if the stream has already closed.
+    }
+    try {
       await controller.dispose();
+    } on Exception {
+      // Initialization can fail or the platform may have released the camera.
     }
   }
 
   void _analyzeFrame(CameraImage image) {
-    if (_processingFrame || !_receiving) return;
-    _processingFrame = true;
-    try {
-      final value = _centerBrightness(image);
-      final now = DateTime.now();
-      final on = value >= _threshold;
-      _consumeSignal(on, now);
-      if (mounted) {
-        setState(() => _signalOn = on);
-      }
-    } finally {
-      _processingFrame = false;
-    }
-  }
-
-  double _centerBrightness(CameraImage image) {
-    final plane = image.planes.first;
-    final bytes = plane.bytes;
-    final pixelStride = plane.bytesPerPixel ?? 1;
-    final rowStride = plane.bytesPerRow;
-    final left = image.width * 2 ~/ 5;
-    final right = image.width * 3 ~/ 5;
-    final top = image.height * 2 ~/ 5;
-    final bottom = image.height * 3 ~/ 5;
-    var total = 0.0;
-    var samples = 0;
-
-    for (var y = top; y < bottom; y += 3) {
-      for (var x = left; x < right; x += 3) {
-        final offset = y * rowStride + x * pixelStride;
-        if (offset >= bytes.length) continue;
-        if (pixelStride >= 4 && offset + 2 < bytes.length) {
-          final b = bytes[offset];
-          final g = bytes[offset + 1];
-          final r = bytes[offset + 2];
-          total += .0722 * b + .7152 * g + .2126 * r;
-        } else {
-          total += bytes[offset];
-        }
-        samples++;
-      }
-    }
-    return samples == 0 ? 0 : total / samples / 255;
-  }
-
-  void _consumeSignal(bool on, DateTime now) {
-    _stateChangedAt ??= now;
-    if (on != _signalOn) {
-      final elapsed = now.difference(_stateChangedAt!).inMilliseconds;
-      if (_signalOn) {
-        _symbols += elapsed < _unitMs * 2 ? '.' : '-';
-        _lastPulseEndedAt = now;
-        _letterCommitted = false;
-        _wordCommitted = false;
-      }
-      _stateChangedAt = now;
-    }
-
-    if (!on && _lastPulseEndedAt != null) {
-      final silence = now.difference(_lastPulseEndedAt!).inMilliseconds;
-      if (!_letterCommitted && silence >= _unitMs * 3) {
-        if (_symbols.isNotEmpty) _decoded += MorseCodec.decode(_symbols);
-        _symbols = '';
-        _letterCommitted = true;
-      }
-      if (!_wordCommitted && silence >= _unitMs * 7) {
-        if (_decoded.isNotEmpty && !_decoded.endsWith(' ')) _decoded += ' ';
-        _wordCommitted = true;
-      }
+    final now = _frameClock.elapsed;
+    final contrast = CameraLightMeter.measure(image);
+    if (contrast == null) return;
+    final previous = (
+      _detector.ready,
+      _detector.signalOn,
+      _detector.symbols,
+      _detector.decoded,
+    );
+    _detector.addSample(contrast, now);
+    if (previous !=
+        (
+          _detector.ready,
+          _detector.signalOn,
+          _detector.symbols,
+          _detector.decoded,
+        )) {
+      setState(() {});
     }
   }
 
@@ -409,7 +379,8 @@ class _ReceiverPageState extends State<ReceiverPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     final controller = _controller;
-    if (controller != null) unawaited(controller.dispose());
+    _controller = null;
+    if (controller != null) unawaited(_releaseCamera(controller));
     super.dispose();
   }
 
@@ -427,10 +398,10 @@ class _ReceiverPageState extends State<ReceiverPage>
                 color: const Color(0xFFF5F7F7),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
-                  color: _signalOn
+                  color: _detector.signalOn
                       ? Theme.of(context).colorScheme.primary
                       : const Color(0xFFD5DADA),
-                  width: _signalOn ? 2 : 1,
+                  width: _detector.signalOn ? 2 : 1,
                 ),
               ),
               child: SingleChildScrollView(
@@ -438,13 +409,13 @@ class _ReceiverPageState extends State<ReceiverPage>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     SelectableText(
-                      _decoded.isEmpty ? '—' : _decoded,
+                      _detector.decoded.isEmpty ? '—' : _detector.decoded,
                       style: Theme.of(context).textTheme.headlineMedium,
                     ),
-                    if (_symbols.isNotEmpty) ...[
+                    if (_detector.symbols.isNotEmpty) ...[
                       const SizedBox(height: 12),
                       Text(
-                        _symbols,
+                        _detector.symbols,
                         style: TextStyle(
                           color: Theme.of(context).colorScheme.primary,
                         ),
@@ -463,6 +434,11 @@ class _ReceiverPageState extends State<ReceiverPage>
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ),
+          if (_receiving)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(_detector.ready ? '受信中' : '明るさを調整中…'),
+            ),
           const SizedBox(height: 12),
           Row(
             children: [
@@ -471,7 +447,7 @@ class _ReceiverPageState extends State<ReceiverPage>
                   style: FilledButton.styleFrom(
                     minimumSize: const Size.fromHeight(56),
                   ),
-                  onPressed: _starting
+                  onPressed: _starting || _stopping
                       ? null
                       : (_receiving ? _shutdownCamera : _startCamera),
                   icon: Icon(_receiving ? Icons.stop : Icons.camera_alt),
